@@ -2,6 +2,7 @@
 
 import extensions.adb
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.staticCFunction
 import model.UsbSession
 import model.command.Parameter
 import model.command.PrintableCommand
@@ -16,6 +17,10 @@ import model.command.softwareRequirements.assertRequirements
 import model.command.toSessionOrThrow
 import model.peripheral.Peripheral
 import model.streaming.StreamingType
+import platform.posix.SIGINT
+import platform.posix.SIGTERM
+import platform.posix.SIG_DFL
+import platform.posix.signal
 import platform.posix.sleep
 import kotlin.time.Duration.Companion.seconds
 
@@ -245,19 +250,48 @@ private fun Session.run() {
     }
 }
 
+private fun registerShutdownSignalHandlers() {
+    val handler =
+        staticCFunction<Int, Unit> { _ ->
+            sessionActive.value = 0
+        }
+    signal(SIGINT, handler)
+    signal(SIGTERM, handler)
+}
+
+private fun restoreDefaultSignalHandlers() {
+    signal(SIGINT, SIG_DFL)
+    signal(SIGTERM, SIG_DFL)
+}
+
 private fun Session.run(type: StreamingType) {
+    registerShutdownSignalHandlers()
     UsbInteropImpl.runSession {
         val peripheral =
             deviceInAccessoryModeOrNull()
                 ?: throw IllegalStateException("No device in Accessory Mode available.")
+        if (sessionActive.value == 0) return@runSession
+
         if (hasSkipAppInstallParameter) {
             println("Skipping app installation")
         } else {
             peripheral.installAccessoryAppOrThrow()
         }
-        waitUntilAccessoryReady()
+        if (sessionActive.value == 0) return@runSession
 
-        peripheral.startService()
-        startStreamingFromPeripheral(peripheral, type)
+        waitUntilAccessoryReady()
+        if (sessionActive.value == 0) return@runSession
+
+        try {
+            peripheral.startService()
+            if (sessionActive.value == 1) {
+                startStreamingFromPeripheral(peripheral, type)
+            }
+        } finally {
+            if (sessionActive.value == 0) {
+                restoreDefaultSignalHandlers()
+                peripheral.stop()
+            }
+        }
     }
 }

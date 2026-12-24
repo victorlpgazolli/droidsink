@@ -22,6 +22,7 @@ import kotlinx.cinterop.ptr
 import kotlinx.cinterop.value
 import libusb.LIBUSB_ENDPOINT_IN
 import libusb.LIBUSB_ENDPOINT_OUT
+import libusb.LIBUSB_ERROR_INTERRUPTED
 import libusb.LIBUSB_REQUEST_TYPE_VENDOR
 import libusb.libusb_claim_interface
 import libusb.libusb_close
@@ -32,7 +33,7 @@ import libusb.libusb_free_device_list
 import libusb.libusb_get_device
 import libusb.libusb_get_device_descriptor
 import libusb.libusb_get_device_list
-import libusb.libusb_handle_events
+import libusb.libusb_handle_events_timeout_completed
 import libusb.libusb_open
 import libusb.libusb_open_device_with_vid_pid
 import libusb.libusb_release_interface
@@ -47,6 +48,7 @@ import platform.posix.fprintf
 import platform.posix.sleep
 import platform.posix.stderr
 import platform.posix.time
+import platform.posix.timeval
 import kotlin.concurrent.AtomicInt
 
 internal val sessionActive: AtomicInt = AtomicInt(1)
@@ -213,11 +215,22 @@ internal class UsbSessionInternal(
 
         handle.startStreaming(type)
 
-        while (sessionActive.value == 1) {
-            val result = libusb_handle_events(contextPointer)
-            if (result != 0) {
-                fprintf(stderr, "Event handler error: %s\n", libusb_error_name(result))
-                break
+        memScoped {
+            val timeout =
+                alloc<timeval>().apply {
+                    tv_sec = 0
+                    tv_usec = 100_000
+                }
+
+            while (sessionActive.value == 1) {
+                val result = libusb_handle_events_timeout_completed(contextPointer, timeout.ptr, null)
+                if (result != 0) {
+                    if (result == LIBUSB_ERROR_INTERRUPTED && sessionActive.value == 0) {
+                        break
+                    }
+                    fprintf(stderr, "Event handler error: %s\n", libusb_error_name(result))
+                    break
+                }
             }
         }
 
@@ -233,7 +246,7 @@ internal class UsbSessionInternal(
     ) {
         val start = time(null)
 
-        while (true) {
+        while (sessionActive.value == 1) {
             if (timeoutSeconds > 0 && time(null) - start > timeoutSeconds) {
                 error("Timeout waiting for accessory to be ready")
             }
